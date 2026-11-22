@@ -1,0 +1,74 @@
+vm-mig-info() {
+  local vm="$1"
+  local ns="$2"
+
+  if [[ -z "$vm" ]]; then
+    echo "Usage: vm-mig-info <vm-name> [namespace]"
+    return 1
+  fi
+
+  # Auto-detect namespace across all namespaces if not provided
+  if [[ -z "$ns" ]]; then
+    ns=$(oc get vmi -A --no-headers 2>/dev/null | awk -v name="$vm" '$2 == name {print $1; exit}')
+    if [[ -z "$ns" ]]; then
+      echo "Error: VMI '$vm' not found in any namespace."
+      return 1
+    fi
+  fi
+
+  echo "=========================================="
+  echo "VM: $vm | Namespace: $ns"
+  echo "=========================================="
+
+  # 1. Fetch Migration State from VMI
+  local mig_json
+  mig_json=$(oc get vmi "$vm" -n "$ns" -o jsonpath='{.status.migrationState}' 2>/dev/null)
+
+  if [[ -z "$mig_json" || "$mig_json" == "{}" ]]; then
+    echo "No live migration history recorded on this VMI."
+    return 0
+  fi
+
+  local start_ts end_ts src_node dst_node completed
+  start_ts=$(oc get vmi "$vm" -n "$ns" -o jsonpath='{.status.migrationState.startTimestamp}')
+  end_ts=$(oc get vmi "$vm" -n "$ns" -o jsonpath='{.status.migrationState.endTimestamp}')
+  src_node=$(oc get vmi "$vm" -n "$ns" -o jsonpath='{.status.migrationState.sourceNode}')
+  dst_node=$(oc get vmi "$vm" -n "$ns" -o jsonpath='{.status.migrationState.targetNode}')
+  completed=$(oc get vmi "$vm" -n "$ns" -o jsonpath='{.status.migrationState.completed}')
+
+  echo -e "\n[1] Migration Timing & Path:"
+  echo "  Start Time : ${start_ts:-N/A}"
+  echo "  End Time   : ${end_ts:-In Progress}"
+  echo "  Source Node: ${src_node:-N/A}"
+  echo "  Target Node: ${dst_node:-N/A}"
+  echo "  Completed  : ${completed:-N/A}"
+
+  # 2. Check VMIM Objects to infer reason
+  echo -e "\n[2] Matching VMIM Objects (Trigger Clues):"
+  local vmims
+  vmims=$(oc get vmim -n "$ns" --no-headers 2>/dev/null | awk -v v="$vm" '$0 ~ v {print $1}')
+
+  if [[ -z "$vmims" ]]; then
+    echo "  No active VMIM objects found (likely garbage-collected)."
+  else
+    for m in $vmims; do
+      local reason="Manual / Unknown"
+      [[ "$m" == kubevirt-eviction-* ]] && reason="Node Drain / Eviction / Descheduler"
+      [[ "$m" == kubevirt-workload-update-* ]] && reason="Cluster / CNV Workload Update"
+      [[ "$m" == kubevirt-migrate-* || "$m" == virtctl-migrate-* ]] && reason="Manual Migration (Console/CLI)"
+      echo "  - $m  -->  Likely Reason: $reason"
+    done
+  fi
+
+  # 3. Check Recent VMI Events
+  echo -e "\n[3] Recent VMI Events (Last 1h):"
+  oc get events -n "$ns" --field-selector "involvedObject.name=$vm" \
+    --sort-by='.lastTimestamp' \
+    -o custom-columns="TIME:.lastTimestamp,REASON:.reason,MESSAGE:.message" 2>/dev/null | tail -n 10
+
+  # 4. Check Source Node Current State
+  if [[ -n "$src_node" ]]; then
+    echo -e "\n[4] Source Node ($src_node) Status:"
+    oc get node "$src_node" --no-headers 2>/dev/null | awk '{print "  Status: " $2 " | Roles: " $3}'
+  fi
+}
