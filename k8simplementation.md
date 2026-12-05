@@ -237,3 +237,379 @@ CREATE INDEX idx_k8s_objects_labels
    - **Out-of-order test:** Replay an older `pull` message after a newer `watch` update and verify `resource_version` prevents regression.
    - **Missed-delete test:** Drop a `Watch DELETED` message and verify the next `pull` + reaper marks `deleted_at`.
    - **API outage test:** Block `/readyz` and verify `api_reachable = false`, `is_stale = true`, and that the reaper does **not** wipe live objects.
+
+---
+
+## 9. Kafka-to-PostgreSQL Go Consumer (`systemd` Single Binary) Specification
+
+This section serves as the implementation reference for the standalone Go consumer (`services/k8s-state-ingestor/`), designed to run as a `systemd` service directly on the PostgreSQL host with **30-minute `pull` + `watch`**.
+
+### A. Tech Stack & Deployment Model
+- **Language & Build:** Go 1.22+, `CGO_ENABLED=0` static binary (no `librdkafka` or C dependencies).
+- **Kafka Client:** `github.com/twmb/franz-go` (`kgo`) with TLS/SASL support and `kgo.DisableAutoCommit()`.
+- **PostgreSQL Driver:** `github.com/jackc/pgx/v5` (`pgxpool`) connecting over `localhost` or Unix socket (`max_conns: 6`).
+- **Host Isolation (`systemd`):**
+  - Run as non-root `k8s-state` user.
+  - Set `MemoryMax=512M`, `GOMEMLIMIT=400MiB`, `CPUQuota=150%`, `TimeoutStopSec=30s` so Kafka spikes cannot starve PostgreSQL.
+  - Expose `/healthz` and `/metrics` on `127.0.0.1:9102`.
+
+### B. Binary & Package Layout
+```text
+services/k8s-state-ingestor/
+├── cmd/k8s-state/main.go          # CLI ("ingest", "migrate"), reaper ticker, HTTP /healthz & /metrics
+├── internal/
+│   ├── config/config.go           # YAML + env (POSTGRES_DSN, KAFKA_SASL_PASSWORD) config
+│   ├── parser/otel.go             # OTLP JSON parser for k8sobjectsreceiver & httpcheck
+│   ├── store/postgres.go          # pgxpool batch UNNEST upsert, soft-delete, cluster_health, reaper
+│   └── ingestor/ingestor.go       # franz-go micro-batch poll loop, retry backoff, DLQ
+├── migrations/001_init.sql        # cluster_health + k8s_objects DDL
+└── deploy/
+    ├── config.example.yaml
+    └── k8s-state-ingestor.service
+```
+
+### C. Consumer Processing Rules
+1. **Micro-Batching:** Poll up to **500 records** or **500ms** (`batch_max_wait`), whichever comes first.
+2. **In-Memory Batch Deduplication:** Before hitting PostgreSQL, deduplicate records within the batch by `(cluster_id, kind, namespace, name)`, keeping the highest `resource_version` (or newer `uid` if recreated; prefer `DELETED` at equal `resource_version`). This prevents `ON CONFLICT DO UPDATE command cannot affect row a second time` errors.
+3. **Single-Transaction Apply, Burst Protection & Offset Commit:**
+   - **In-memory `(uid, resourceVersion)` pull cache:** Skip unchanged `pull` objects already written within `min_seen_refresh_interval` (`15m`) before hitting PostgreSQL, while still updating `cluster_health.last_pull_at`.
+   - **SQL-level skip guard:** `ON CONFLICT DO UPDATE ... WHERE` skips row writes when `uid` matches, `resource_version` has not increased, `deleted_at IS NULL`, and `last_seen_at` is within `15m`.
+   - **Batch pacing:** Apply `min_batch_interval` (`50ms`) after full batches so 150-cluster `pull` bursts drain smoothly without starving `k8s-state-api` reads.
+   - Execute batch `UNNEST` upsert, batch `UNNEST` soft-delete, and `cluster_health` timestamp/heartbeat updates in **one PostgreSQL transaction**.
+   - Call `CommitRecords` **only after** `COMMIT` succeeds.
+   - On PostgreSQL errors, retry with exponential backoff (`1s` → `30s`) without committing Kafka offsets.
+4. **Dead-Letter Queue (DLQ):** On JSON/schema parse errors, publish the raw message + error metadata to `k8s.state.dlq` and continue rather than crash-looping.
+5. **Reaper Cadence (Tuned for 30m `pull` + Backlog Safety):**
+   - Run every **10 minutes** in a background goroutine.
+   - Soft-delete (`deleted_at = NOW()`) rows where `deleted_at IS NULL AND last_seen_at < NOW() - 90m` (`3x` the 30m pull interval) **only** when `cluster_health.api_reachable = TRUE`, `api_last_checked_at > NOW() - 3m`, and `last_object_event_at > NOW() - 45m` (pauses reaping automatically while catching up on a multi-hour Kafka backlog).
+   - Hard-delete (`DELETE`) rows where `deleted_at < NOW() - 24h`.
+
+### D. OTLP JSON Parsing & Schema Checklist
+When validating against live Kafka messages from `otelcol-contrib`:
+- **Kafka exporter encoding:** Confirm the OTel Collector Kafka exporter uses `otlp_json` (if `otlp_proto` is used, switch exporter to `otlp_json` or add Protobuf unmarshaling).
+- **Body format:** Support both `kvlistValue` (native structured OTLP log body) and `stringValue` (JSON string) in `logRecords[].body`.
+- **Watch vs. Pull:**
+  - `watch` events wrap `{"type": "ADDED"|"MODIFIED"|"DELETED", "object": {...}}` (or carry `k8s.event.type` in `logRecord.attributes`). Ignore `BOOKMARK` and `ERROR`.
+  - `pull` events emit the Kubernetes object directly (`isPull = true`), updating `cluster_health.last_pull_at`.
+- **Cluster ID:** Read from `resource.attributes` (`k8s.cluster.name`, `cluster_id`, or `openshift.cluster.id`), falling back to `ingest.default_cluster`.
+- **Payload hygiene:** Strip `metadata.managedFields` in `parser` even if OTel `transform` missed it, and extract `phase`, `node_name`, and `labels` for indexed queries.
+
+---
+
+## 10. PostgreSQL Table Examples & Query Patterns
+
+### A. Example Data Layout
+
+#### `cluster_health` (1 row per cluster)
+| cluster_id | api_reachable | api_last_checked_at | last_object_event_at | last_pull_at |
+|---|---|---|---|---|
+| `ocp-virt-01` | `true` | `2026-12-05 19:20:05Z` | `2026-12-05 19:20:03Z` | `2026-12-05 19:00:12Z` |
+| `ocp-virt-02` | `false` | `2026-12-05 19:19:50Z` | `2026-12-05 19:14:10Z` | `2026-12-05 18:55:00Z` |
+
+#### `k8s_objects` (1 row per active or recently soft-deleted object)
+| cluster_id | kind | namespace | name | uid | resource_version | phase | node_name | labels (JSONB) | last_seen_at | deleted_at |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `ocp-virt-01` | `VirtualMachineInstance` | `prod-vms` | `db-vm-01` | `a1b2...` | `9845120` | `Running` | `worker-03` | `{"app":"db"}` | `19:20:01Z` | `NULL` |
+| `ocp-virt-01` | `Pod` | `prod-vms` | `virt-launcher-db-vm-01-x9k` | `c3d4...` | `9845118` | `Running` | `worker-03` | `{"vm.kubevirt.io/name":"db-vm-01"}` | `19:19:58Z` | `NULL` |
+| `ocp-virt-01` | `Node` | `""` | `worker-03` | `e5f6...` | `9845001` | `Ready=True` | `worker-03` | `{"node-role.kubernetes.io/worker":""}` | `19:19:40Z` | `NULL` |
+
+*(Note: `namespace` is `""` for cluster-scoped objects such as `Node`, `PersistentVolume`, and `ClusterOperator`.)*
+
+### B. Common Query Patterns
+
+#### 1. Cluster Freshness Check
+```sql
+SELECT
+    cluster_id,
+    api_reachable,
+    api_last_checked_at,
+    (NOT api_reachable OR api_last_checked_at < NOW() - INTERVAL '3 minutes') AS is_stale
+FROM cluster_health
+WHERE cluster_id = $1;
+```
+
+#### 2. Bounded List of Non-Running Objects (with GIN Label Filter)
+```sql
+SELECT kind, namespace, name, phase, node_name, last_seen_at,
+       raw_object->'status'->'conditions' AS conditions
+FROM k8s_objects
+WHERE cluster_id = $1
+  AND kind = $2
+  AND deleted_at IS NULL
+  AND phase <> 'Running'
+  AND labels @> $3::jsonb
+ORDER BY last_seen_at DESC
+LIMIT 50;
+```
+
+#### 3. KubeVirt VM Topology Join (`VM → VMI → virt-launcher Pod → Node`)
+```sql
+WITH vmi AS (
+    SELECT namespace, name, node_name, phase, raw_object, last_seen_at
+    FROM k8s_objects
+    WHERE cluster_id = $1 AND kind = 'VirtualMachineInstance'
+      AND namespace = $2 AND name = $3 AND deleted_at IS NULL
+)
+SELECT
+    o.kind, o.name, o.phase, o.node_name, o.last_seen_at,
+    o.raw_object->'status' AS status
+FROM k8s_objects o
+JOIN vmi ON o.cluster_id = $1 AND o.deleted_at IS NULL
+WHERE
+    (o.kind = 'VirtualMachine' AND o.namespace = vmi.namespace AND o.name = vmi.name)
+ OR (o.kind = 'VirtualMachineInstance' AND o.namespace = vmi.namespace AND o.name = vmi.name)
+ OR (o.kind = 'Pod' AND o.namespace = vmi.namespace AND o.labels->>'vm.kubevirt.io/name' = vmi.name)
+ OR (o.kind = 'Node' AND o.name = vmi.node_name);
+```
+
+#### 4. Node Drain / Eviction Context (`Node → Pods on Node → PDBs`)
+```sql
+SELECT kind, namespace, name, phase,
+       raw_object->'status' AS status
+FROM k8s_objects
+WHERE cluster_id = $1
+  AND deleted_at IS NULL
+  AND (
+      (kind = 'Node' AND name = $2)
+   OR (kind = 'Pod' AND node_name = $2)
+   OR (kind = 'PodDisruptionBudget')
+  )
+LIMIT 100;
+```
+
+---
+
+## 11. Read-Only State API Microservice & Design Patterns
+
+Keep the **Read API (`k8s-state-api`)** separate from the ingestor, connecting to PostgreSQL with a **`SELECT`-only role** (`k8s_state_reader`).
+
+### Design Patterns Used
+1. **CQRS (Command Query Responsibility Segregation):**
+   - **Write side (`k8s-state-ingestor`):** Kafka → PostgreSQL (`k8s_state_writer`), optimized for micro-batch throughput and `resourceVersion` ordering.
+   - **Read side (`k8s-state-api`):** PostgreSQL → Agent/UI (`k8s_state_reader`), optimized for indexed lookups, joins, and bounded JSON projections.
+2. **Facade / BFF (Backend-for-Frontend):**
+   - Expose 5–6 domain-focused endpoints (mapping 1:1 to MCP tools) rather than generic SQL or a `kube-apiserver` proxy:
+     - `GET /v1/clusters/{cluster}/health`
+     - `GET /v1/clusters/{cluster}/objects/{kind}/{namespace}/{name}`
+     - `GET /v1/clusters/{cluster}/objects/{kind}` *(clamped `limit <= 50`)*
+     - `GET /v1/clusters/{cluster}/vms/{namespace}/{name}/topology`
+     - `GET /v1/clusters/{cluster}/nodes/{name}/context`
+3. **Repository + Read-Model Projection + Freshness Envelope:**
+   - Project `raw_object` down to diagnostic fields (`metadata`, `status`, key `spec` fields) to protect LLM context windows.
+   - Wrap every response in a standard freshness envelope:
+     ```json
+     {
+       "cluster_id": "ocp-virt-01",
+       "api_reachable": true,
+       "is_stale": false,
+       "last_heartbeat_at": "2026-12-05T19:20:05Z",
+       "data": {}
+     }
+     ```
+
+### Suggested Package Layout (`k8s-state-api`)
+```text
+cmd/k8s-state-api/main.go        # HTTP / MCP server, graceful shutdown, /healthz
+internal/api/handlers.go         # Input validation, freshness envelope, limit clamping
+internal/api/repository.go       # Read-only SQL queries (cluster_health + k8s_objects joins)
+internal/api/models.go           # Projected DTOs (VMTopology, NodeContext, ObjectSummary)
+```
+
+---
+
+## 12. End-to-End Propagation Latency Breakdown
+
+For a live cluster change (e.g., a `Deployment` scaling from `2 → 1` Pods):
+
+| Stage | Typical Latency | Notes |
+|---|---|---|
+| 1. `kube-apiserver` → OTel Collector (`watch`) | **50–200 ms** | Watch is an open HTTP/2 stream notified immediately by etcd. |
+| 2. OTel Collector `batch` processor | **200 ms – 1 s** | Controlled by `batch.timeout` in Collector config. |
+| 3. Kafka broker → Go Consumer poll | **20–100 ms** | Network + Kafka fetch. |
+| 4. Consumer micro-batch + Postgres `COMMIT` | **10–500 ms** | Up to `batch_max_wait` (`500ms`) on quiet clusters; `< 50ms` under load. |
+| **Total (Normal `watch` path)** | **~0.5 – 2.5 seconds** | |
+
+- **Scale-down lifecycle (`2 → 1`):** `k8s_objects` reflects `Terminating` (`Watch MODIFIED` with `deletionTimestamp`) within **~1–2s**, and sets `deleted_at` (`Watch DELETED`) **~1–2s** after `terminationGracePeriodSeconds` completes and Kubernetes removes the Pod.
+- **Worst-case missed delete:** If `watch` disconnects right as a `DELETED` event fires, the `30m pull` + `90m` reaper catches it within **up to 90 minutes**.
+- **Low-latency tuning:** To drop normal latency under `~500ms`, set OTel Collector `batch.timeout: 200ms` and `ingest.batch_max_wait: 100ms–200ms`.
+
+---
+
+## 13. Agent-Ready Output Projection (`k8s-state-api`)
+
+Returning raw `raw_object->'status'` directly is too noisy for an LLM agent (for example, `Node.status.images` alone can add 10–30 KB of irrelevant image lists). The Read API should project and summarize fields deterministically:
+
+1. **Strip High-Noise Fields:** Drop `Node.status.images`, `status.volumesInUse` (unless diagnosing storage), and unneeded `metadata.annotations`.
+2. **Extract Deterministic Diagnostic Signals:**
+   - **Pod:** `waiting_reason` (`ImagePullBackOff`, `CrashLoopBackOff`), `last_exit_code` / `terminated_reason` (`OOMKilled`), `unready_containers`.
+   - **Node:** `ready` (`True`/`False`/`Unknown`), active `pressure_conditions` (`MemoryPressure`, `DiskPressure`, `PIDPressure`), `unschedulable` / taints.
+   - **PDB:** `blocks_eviction: (disruptionsAllowed == 0)`.
+   - **VMI / Migration:** `phase`, `migration_phase`, `unhealthy_conditions` (only conditions where `status != "True"` or degraded).
+3. **Pair State with Splunk `Event`s:** PostgreSQL (`k8s_objects`) provides **what** is stuck; Splunk `Event`s provide **why** (e.g., `0/6 nodes are available: Insufficient memory`).
+
+### Example Projected Response (`get_vm_topology`)
+```json
+{
+  "cluster_id": "ocp-virt-01",
+  "api_reachable": true,
+  "is_stale": false,
+  "stale_reason": null,
+  "last_heartbeat_at": "2026-12-05T19:20:05Z",
+  "data": {
+    "vm": {
+      "namespace": "prod-vms",
+      "name": "db-vm-01",
+      "printable_status": "Starting",
+      "last_seen_at": "2026-12-05T19:20:01Z"
+    },
+    "vmi": {
+      "phase": "Scheduling",
+      "node_name": null,
+      "unhealthy_conditions": [
+        { "type": "Ready", "status": "False", "reason": "PodCondition", "message": "Pod is Pending" }
+      ]
+    },
+    "pod": {
+      "name": "virt-launcher-db-vm-01-x9k",
+      "phase": "Pending",
+      "unhealthy_conditions": [
+        { "type": "PodScheduled", "status": "False", "reason": "Unschedulable", "message": "0/6 nodes are available: 6 Insufficient memory." }
+      ],
+      "waiting_containers": []
+    },
+    "pvcs": [
+      { "name": "db-vm-01-rootdisk", "phase": "Bound", "storage_class": "ocs-storagecluster-ceph-rbd" }
+    ],
+    "node": null
+  }
+}
+```
+
+---
+
+## 14. Fallback Strategies for Stale Data
+
+When `is_stale = true` or `last_seen_at` is old, `k8s-state-api` and the diagnostic agent classify the cause from `cluster_health` without giving the agent direct cluster access:
+
+| `cluster_health` Signal | `stale_reason` | Root Cause |
+|---|---|---|
+| `api_reachable = false` *(heartbeat recent)* | `API_UNREACHABLE` | `kube-apiserver` or `etcd` is down/unreachable on the cluster. |
+| `api_last_checked_at > 3m` old **or** `last_pull_at > 45m` old | `PIPELINE_STALE` | OTel Collector died, Kafka consumer lagged, or cluster egress broke. |
+
+### 3-Tier Fallback Flow
+
+1. **Fallback 1 — Pivot to Independent Off-Cluster Telemetry (Prometheus & Splunk):**
+   - **Prometheus / Thanos (`kube-state-metrics`, KubeVirt metrics, `up` metrics):** Runs on an independent scrape/remote-write path; confirms whether `kube-apiserver` is up and provides current `Pod`/`VMI`/`Node` phase gauges during OTel/Kafka lag.
+   - **Splunk (Node/Container logs):** OTel DaemonSet continues shipping `/var/log/pods` and host logs even when `kube-apiserver` is down, exposing `etcd`, `kube-apiserver`, `kubelet`, or `OVN` errors.
+2. **Fallback 2 — Fail-Safe / Degraded Agent Output (Never Treat Stale State as Live):**
+   - **If `API_UNREACHABLE`:** Pivot diagnosis to *"Control Plane / API Server Unreachable"*, treat `k8s_objects` strictly as **last-known pre-outage context**, and escalate rather than issuing normal workload remediation.
+   - **If `PIPELINE_STALE`:** Emit a telemetry-stale warning/stop reason, cross-check Prometheus/Splunk, and instruct the operator to check OTel Collector and `k8s_state_messages_consumed_total` / Kafka consumer lag.
+3. **Fallback 3 — Optional Read-Only API Proxy (Only If Inbound Cluster Access Is Permitted):**
+   - If the cluster is strictly push-only (zero inbound connections), **omit this tier** and stop at Fallbacks 1 & 2.
+   - If `k8s-state-api` is permitted a restricted read-only ServiceAccount (while the **agent** still has zero cluster access), on `PIPELINE_STALE` it may perform a rate-limited, single-object `GET` (never `Secret`s, never unbounded `LIST`), refresh the row in PostgreSQL, and return it to the agent.
+
+---
+
+## 15. Production-Readiness Checklist (150+ Regulated Clusters)
+
+Before rolling out across 150+ OpenShift clusters in banking/healthcare environments, complete these remaining items:
+
+1. **In-Cluster OTel Collector Manifests & RBAC:**
+   - Configure `k8sobjectsreceiver` (`watch` + `30m pull` on targeted kinds only, **no `secrets`**) and `httpcheck` (`/readyz` every `30s`).
+   - Add `transform` processor to drop `metadata.managedFields` and **`spec.containers[].env[].value`** (preventing plain env-var secret leakage).
+   - Export with `encoding: otlp_json` and partition key `<cluster_id>/<apiVersion>/<kind>/<namespace>/<name>`. (Consumer-side `seenCache`, SQL `WHERE` skip, and `min_batch_interval` absorb simultaneous 150-cluster `30m pull` bursts without requiring cluster-side pull jittering.)
+2. **Kafka Topic Sizing:**
+   - `k8s.state`: 24–48 partitions, 24h retention.
+   - `k8s.heartbeat`: 6–12 partitions, 1h retention.
+   - `k8s.state.dlq`: 6 partitions, 7d retention.
+3. **OTLP Payload Verification & Tests:**
+   - Capture one real `pull`, `watch`, and `httpcheck` JSON message from `otelcol-contrib` and verify `internal/parser/otel.go` against it.
+   - Run `go mod tidy`, `go build`, unit tests for `parser` / `deduplicateEvents`, and outage chaos tests.
+4. **Governance & Audit Controls:**
+   - **Skip Fallback 3** (live cluster proxy) in strict PCI/HIPAA zones to preserve 100% push-only egress from clusters.
+   - Enforce TLS/mTLS across OTel → Kafka → Ingestor and `k8s-state-api` → PostgreSQL.
+   - Emit Prometheus alerts on `k8s_state_db_errors_total`, `k8s_state_dlq_published_total`, Kafka consumer lag, and stale clusters.
+
+---
+
+## 16. Hardened Standalone PostgreSQL VM Checklist
+
+When running PostgreSQL and the `k8s-state-ingestor` `systemd` service on the same hardened standalone VM across 150+ clusters:
+
+### A. Table Bloat, `autovacuum` & WAL Tuning
+Because `watch` updates and 30-minute `last_seen_at` refreshes generate frequent row updates:
+```sql
+ALTER TABLE k8s_objects SET (
+    fillfactor = 80,
+    autovacuum_vacuum_scale_factor = 0.02,
+    autovacuum_analyze_scale_factor = 0.01,
+    autovacuum_vacuum_cost_limit = 1000
+);
+```
+- **Storage & WAL:** Place `data` and `pg_wal` on fast SSD/NVMe; set `max_wal_size = 4GB` (or `8GB`), `checkpoint_completion_target = 0.9`. Keep `synchronous_commit = on` for strict durability (or `off` only if <1s replay from Kafka on sudden power loss is acceptable).
+- **Memory & Connections:** Set `shared_buffers = 25%` of VM RAM (leaving headroom for OS page cache and `k8s-state-ingestor`'s `MemoryMax=512M`), `effective_cache_size = 60%` of RAM, `work_mem = 16MB–32MB`, `max_connections = 100`.
+- **Query Observability:** Enable `pg_stat_statements` to monitor slow JSONB/join queries from `k8s-state-api`.
+
+### B. Least-Privilege Roles & `pg_hba.conf` Hardening
+```sql
+-- Ingestor role (local systemd service only)
+CREATE ROLE k8s_state_writer LOGIN PASSWORD '...';
+GRANT SELECT, INSERT, UPDATE, DELETE ON k8s_objects, cluster_health TO k8s_state_writer;
+
+-- Read API role (remote k8s-state-api only)
+CREATE ROLE k8s_state_reader LOGIN PASSWORD '...';
+GRANT SELECT ON k8s_objects, cluster_health TO k8s_state_reader;
+```
+- **`pg_hba.conf`:**
+  - `local` / `127.0.0.1/32`: allow `k8s_state_writer` with `scram-sha-256` (never `trust`).
+  - `hostssl`: allow `k8s_state_reader` **only** from the `k8s-state-api` subnet with `scram-sha-256` (or `cert` mTLS).
+- **Disk & Backups:** Enable full-disk encryption (LUKS) and automated encrypted base backups + WAL archiving (`pgBackRest` or `WAL-G`). Because Kafka buffers 24h of events, short VM reboots/maintenance windows recover automatically without data loss.
+
+---
+
+## 17. Implementation Plan for `k8s-state-api`
+
+Build `k8s-state-api` as a stateless Go HTTP/MCP service (can live at `cmd/k8s-state-api` in `services/k8s-state-ingestor/` to share models/config) connecting to PostgreSQL as `k8s_state_reader`:
+
+1. **Phase 1 — Repository & SQL Layer (`internal/api/repository.go`):**
+   - Implement `pgxpool` queries (`MaxConns = 15–20`, `statement_timeout = 5s`):
+     - `GetClusterHealth(clusterID)`
+     - `GetObject(clusterID, kind, namespace, name)`
+     - `ListObjects(clusterID, kind, filters, limit<=50)`
+     - `GetVMTopology(clusterID, namespace, name)`
+     - `GetNodeContext(clusterID, nodeName)`
+2. **Phase 2 — DTO Projection & Freshness Envelope (`internal/api/models.go`):**
+   - Strip `Node.status.images` and noisy annotations; extract `waiting_reason`, `last_exit_code`, `unhealthy_conditions`, and `blocks_eviction`.
+   - Wrap every response with `{ cluster_id, api_reachable, is_stale, stale_reason, last_heartbeat_at, data }`.
+3. **Phase 3 — Security, Audit & Rate Limiting (`internal/api/handlers.go`):**
+   - Enforce caller authentication (mTLS or JWT) and optional per-caller `cluster_id` allowlist.
+   - Clamp `limit <= 50` and enforce per-caller rate limits.
+   - Emit structured JSON audit logs (`caller`, `cluster_id`, `endpoint`, `kind`, `namespace`, `name`, `status`, `latency_ms`) to Splunk/SIEM.
+4. **Phase 4 — Verification:**
+   - Unit-test DTO projections against real `Pod`, `Node`, `PDB`, `VirtualMachine`, `VirtualMachineInstance`, and `DataVolume` JSON fixtures.
+   - Integration-test `is_stale` / `stale_reason` transitions (`API_UNREACHABLE` vs `PIPELINE_STALE`).
+
+---
+
+## 18. Maintenance Downtime & Kafka Backlog Replay Behavior
+
+When `k8s-state-ingestor` is stopped for maintenance (e.g., **5–6 hours**, `12:00 → 18:00`) while all 150+ clusters continue publishing:
+
+```text
+Topic offsets:
+[ 0 ...... 1,000,000 ]  [ 1,000,001 .................. 3,000,000 ]
+  ▲ Already processed     ▲ Arrived during 6h downtime (12:00 -> 18:00)
+    before 12:00 stop       Consumer resumes HERE at 1,000,001 and
+                            replays forward from 12:00 -> 18:00
+```
+
+1. **During Downtime (`12:00 → 18:00`):**
+   - `k8s.state` (`24h` retention) buffers all missed `watch` and `30m pull` messages safely at the consumer group's last committed offset (`1,000,000`).
+   - `k8s.heartbeat` (`1h` retention) expires older pings, keeping only the latest 1 hour of `/readyz` checks.
+   - `k8s-state-api` marks clusters `is_stale = true` (`PIPELINE_STALE`) after 3 minutes, and the diagnostic agent pivots to Fallbacks 1 & 2 (Prometheus + Splunk).
+   - Ensure Kafka broker `offsets.retention.minutes` exceeds the maintenance window (Kafka default is 7 days).
+2. **On Restart (`18:00`):**
+   - `franz-go` resumes at offset `1,000,001`—it **never** re-reads messages from before `12:00`, and replays `12:00 → 18:00` chronologically per object partition.
+   - `deduplicateEvents()` collapses repeated updates within each 500-record batch, `seenCache` warms back up, and `min_batch_interval` (`50ms`) drains the backlog smoothly without starving `k8s-state-api` reads.
+3. **Reaper Protection During Catch-Up:**
+   - Because `k8s.heartbeat` (`1h`) catches up to `NOW()` before a 6-hour `k8s.state` backlog finishes replaying, `RunReaper` requires `c.last_object_event_at > NOW() - (staleAfter / 2)` (`45m`). This keeps the reaper paused until `k8s.state` reaches within 45 minutes of real time.
