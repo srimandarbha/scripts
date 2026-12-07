@@ -118,10 +118,14 @@ sequenceDiagram
 | **Include in Live-State DB** | `Node`, `Pod`, `PodDisruptionBudget` | Compute health, scheduling, container states, eviction/drain blockers. |
 | **Include in Live-State DB** | `VirtualMachine`, `VirtualMachineInstance`, `VirtualMachineInstanceMigration` | KubeVirt desired vs. running state, node placement, migration failures. |
 | **Include in Live-State DB** | `DataVolume`, `PersistentVolumeClaim`, `PersistentVolume`, `VolumeAttachment`, `StorageClass` | CDI disk import/clone issues, pending PVCs, stuck volume attachments. |
-| **Include in Live-State DB** | `ClusterOperator`, `MachineConfigPool` | OpenShift control-plane and MCO rollout/drain status. |
+| **Include in Live-State DB** | `ClusterOperator`, `MachineConfigPool`, `ClusterVersion`, `UpdateService` *(if OSUS deployed)* | OpenShift control-plane, MCO rollout/drain, and upgrade / `graph-update` status. |
+| **Include in Live-State DB** | `Application`, `ApplicationSet`, `AppProject`, `ArgoCD`, `ConfigMap` *(scoped to `openshift-gitops` only)* | Argo CD sync/health/operationState, root-to-child tree, and `repo-server` / controller config (without exposing `Secret`s). |
+| **Include in Live-State DB** | `Subscription`, `InstallPlan`, `ClusterServiceVersion`, `CatalogSource`, `CSIDriver` | OLM operator upgrade blockers (e.g., Trident, OpenShift GitOps) and active CSI driver checks. |
+| **Include in Live-State DB** | `Deployment`, `StatefulSet`, `Job`, `ValidatingWebhookConfiguration`, `MutatingWebhookConfiguration` | GitOps pod rollouts (`repo-server`, `graph-update`), Argo CD sync hook `Job`s, and webhook sync blockers. |
+| **Include (ACM Hub Profile)** | `ManifestWork`, `Policy`, `ConfigurationPolicy`, `Placement`, `PlacementBinding`, `PlacementDecision`, `GitOpsCluster`, `ManagedCluster`, `ManagedClusterAddon` | Hub-to-spoke ACM delivery, policy compliance/drift, and Argo CD cluster registration. |
 | **Route to Splunk Only** | `Event`, container logs | Append-only time-series history, not current object state. |
 | **Exclude Completely** | `Secret` | Security risk—never ship credentials into Kafka or the state DB. |
-| **Exclude Completely** | `Lease`, `EndpointSlice`, `Endpoints`, generic `ConfigMap` | Extreme watch churn or large low-value payloads. |
+| **Exclude Completely** | `Lease`, `EndpointSlice`, `Endpoints`, generic `ConfigMap` *(outside `openshift-gitops`)* | Extreme watch churn or large low-value payloads. |
 
 ---
 
@@ -515,8 +519,9 @@ When `is_stale = true` or `last_seen_at` is old, `k8s-state-api` and the diagnos
 Before rolling out across 150+ OpenShift clusters in banking/healthcare environments, complete these remaining items:
 
 1. **In-Cluster OTel Collector Manifests & RBAC:**
-   - Configure `k8sobjectsreceiver` (`watch` + `30m pull` on targeted kinds only, **no `secrets`**) and `httpcheck` (`/readyz` every `30s`).
-   - Add `transform` processor to drop `metadata.managedFields` and **`spec.containers[].env[].value`** (preventing plain env-var secret leakage).
+   - Deploy `k8sobjectsreceiver` + `httpcheck` (`/readyz` every `30s`) in a dedicated OpenShift OTel Operator `OpenTelemetryCollector` CR with **`mode: deployment` (`replicas: 1`)** — **never** in the node-level `DaemonSet` (which would multiply `watch`/`LIST` traffic and Kafka messages by node count).
+   - Configure `watch` + `30–60m pull` on targeted kinds only (**no `secrets`**, `ConfigMap`s scoped only to `openshift-gitops`, and use `60m` pull for low-churn static CRDs). Separate **Hub** (ACM CRDs, sized e.g. `1–2 GiB`) vs. **Spoke** profiles, and only include optional CRDs (`tridentorchestrators`, `updateservices`) where installed.
+   - Add `transform` processor to drop `metadata.managedFields` and **`spec.containers[].env[].value`** on `Pod`s (preventing plain env-var secret leakage; read non-secret `repo-server` env config from the `ArgoCD` CR and `openshift-gitops` `ConfigMap`s instead).
    - Export with `encoding: otlp_json` and partition key `<cluster_id>/<apiVersion>/<kind>/<namespace>/<name>`. (Consumer-side `seenCache`, SQL `WHERE` skip, and `min_batch_interval` absorb simultaneous 150-cluster `30m pull` bursts without requiring cluster-side pull jittering.)
 2. **Kafka Topic Sizing:**
    - `k8s.state`: 24–48 partitions, 24h retention.
@@ -613,3 +618,30 @@ Topic offsets:
    - `deduplicateEvents()` collapses repeated updates within each 500-record batch, `seenCache` warms back up, and `min_batch_interval` (`50ms`) drains the backlog smoothly without starving `k8s-state-api` reads.
 3. **Reaper Protection During Catch-Up:**
    - Because `k8s.heartbeat` (`1h`) catches up to `NOW()` before a 6-hour `k8s.state` backlog finishes replaying, `RunReaper` requires `c.last_object_event_at > NOW() - (staleAfter / 2)` (`45m`). This keeps the reaper paused until `k8s.state` reaches within 45 minutes of real time.
+
+---
+
+## 19. Identified Diagnostic Context Gaps & How to Fill Them
+
+While **Prometheus MCP + Splunk MCP (container logs) + PostgreSQL (`k8s_objects`) MCP** covers ~85–90% of Day 2 diagnostics, the following 5 gaps must be closed for complete OpenShift Virtualization SRE coverage:
+
+| # | Gap | Impact on Diagnosis | How to Fill It |
+|---|---|---|---|
+| 1 | **Host/Kernel Logs & K8s `Event`s** | Container logs alone miss `kubelet`, `crio`, `ovs-vswitchd`, `multipathd`/`iscsid`, kernel OOM/hardware errors, and scheduler `Event`s (`Unschedulable`, `FailedAttachVolume`). | 1. Ensure the OTel Collector DaemonSet ships host `journald` / `/var/log/messages` (`kubelet`, `crio`, `ovs-vswitchd`, `dmesg`) to Splunk.<br>2. Verify `k8sobjectsreceiver` is actively routing Kubernetes `Event` objects to Splunk. |
+| 2 | **Missing CNV, Networking & Storage CRDs** | `Pod`/`VMI` state alone cannot diagnose secondary NIC/VLAN/SR-IOV failures, CSI attach limits, or bare-metal node provisioning issues. | Add to `k8sobjectsreceiver` (`watch` + `30m pull`) and `k8s-state-api`: `CSINode`, `NetworkAttachmentDefinition`, `NodeNetworkState`, `NodeNetworkConfigurationPolicy`, `HyperConverged`, `VolumeSnapshot`, `Machine`, `MachineSet`. |
+| 3 | **Change & Transition History** | `k8s_objects` stores only the latest state; the agent cannot see *what* changed or *who* triggered a change right before an outage. | 1. Add an append-only `k8s_object_history` table (24–72h TTL, written only when `resource_version` changes).<br>2. Ship `kube-apiserver` audit logs to Splunk.<br>3. Expose read-only recent AAP/ArgoCD job & sync history to the agent. |
+| 4 | **Unbounded Raw MCP Queries** | Raw SQL against `k8s_objects` (`raw_object` / `Node.status.images`) or unbounded SPL searches overflow LLM context windows and time out. | Expose only the projected, bounded `k8s-state-api` MCP tools (`get_cluster_health`, `get_vm_topology`, `get_node_context`, `list_objects` with `limit <= 50`) and enforce time-bounded, `head`-limited SPL templates in Splunk MCP. |
+| 5 | **Org Policy & Runbook Context** | Telemetry shows *what* is happening, not your organization's rules (85% headroom cap, affinity rules, AAP playbook allowlists, maintenance windows). | Keep domain policies and procedures in `skills/*/SKILL.md` + `references/`, and persist verified root-cause/remediation pairs in `PostgresStore`. |
+| 6 | **GitOps / ACM Upgrade Evidence (`gitops-standards-repo-template`)** | Compute/CNV state alone cannot trace Hub ACM -> Root -> Child Argo CD failures, `repo-server` render drift, or safe operator removal (e.g., Trident). | Add Argo CD, ACM Hub, OLM, and scoped `openshift-gitops` `ConfigMap`s to `k8sobjectsreceiver` (`mode: deployment`, `replicas: 1`) plus read-only Git repo and Argo CD diff MCP access (see [ARGOCD_ACM_AAP_AGENT_RESEARCH.md](./ARGOCD_ACM_AAP_AGENT_RESEARCH.md)). |
+
+### Implementation Order to Close the Gaps
+1. **Splunk Ingestion (Quickest Win):** Confirm `Event`s and node `journald` + `kube-apiserver` audit logs are indexed in Splunk, and add saved/bounded SPL templates to Splunk MCP.
+2. **OTel Collector & Schema:** Add `CSINode`, `NetworkAttachmentDefinition`, `NodeNetworkState`, `NodeNetworkConfigurationPolicy`, `HyperConverged`, `VolumeSnapshot`, `Machine`, and `MachineSet` to `k8sobjectsreceiver`, and add the `k8s_object_history` table (with a 48h retention purge) in PostgreSQL.
+3. **MCP Facade (`k8s-state-api`):** Ensure the Postgres MCP calls `k8s-state-api` projected endpoints rather than raw SQL, and add a `get_recent_changes(cluster_id, kind, namespace, name, window)` tool backed by `k8s_object_history`.
+4. **Skills & Automation History:** Wire `SKILL.md` runbooks (`node-failure-capacity`, `vm-migration-triage`, `aap-remediation`) and a read-only AAP/ArgoCD recent-runs lookup into the agent workflow.
+
+### Proactive Triggers & Remaining Visibility Boundary
+* **Proactive Activation:** Telemetry and MCPs alone do not trigger investigations. Pair the pipeline with Alertmanager/Prometheus webhooks and scheduled sweeps (e.g., periodic `node-failure-capacity` and cluster health checks) so `run_team_workflow` runs automatically before outages escalate.
+* **Remaining ~5% Visibility Boundary (By Design):** Because the agent has zero direct cluster or guest access, two layers remain outside its visibility unless explicitly forwarded:
+  1. **VM Guest-OS Internals** (guest kernel panics, guest disk full, guest application crashes)—unless guest logs/metrics or `virt-launcher` serial console logs are shipped to Splunk.
+  2. **External Physical Infrastructure** (ToR switch/BGP/VLAN issues, external SAN array hardware faults, external DNS/NTP/AD)—though downstream symptoms will still appear in host `dmesg`, `ovs-vswitchd`, and CSI driver logs for escalation.
