@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""
+Read-Only OpenShift Virtualization Node Drain Stall Triage Script.
+
+Automatically identifies cordoned/draining nodes (or inspects a specific --node)
+and pinpoints the exact cause of a drain stall:
+  - Stuck virt-launcher pods & VMI LiveMigratable=False reasons
+  - Active/Pending VMIMs and target pod FailedScheduling events (anti-affinity, CPU/RAM, etc.)
+  - Blocking PodDisruptionBudgets (disruptionsAllowed == 0)
+  - Stuck/errored VolumeAttachments on the draining node
+  - Recent MachineConfigController drain/eviction errors
+
+Exit codes:
+  0 = No active drain stall detected
+  1 = Drain stall blocker(s) identified
+  2 = ERROR querying cluster via `oc`
+"""
+
+import argparse
+import datetime
+import json
+import subprocess
+import sys
+
+
+class EvidenceLogger:
+    def __init__(self, filepath=None):
+        self._fh = open(filepath, "w", encoding="utf-8") if filepath else None
+
+    def log(self, msg=""):
+        print(msg)
+        if self._fh:
+            self._fh.write(msg + "\n")
+
+    def close(self):
+        if self._fh:
+            self._fh.flush()
+            self._fh.close()
+            self._fh = None
+
+
+def run_oc_json(args, optional=False):
+    cmd = ["oc"] + args + ["-o", "json"]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        return json.loads(res.stdout)
+    except (subprocess.CalledProcessError, json.JSONDecodeError) as e:
+        if optional:
+            return {"items": []}
+        print(f"ERROR: {' '.join(cmd)} failed: {e}", file=sys.stderr)
+        sys.exit(2)
+
+
+def run_oc_text(args):
+    cmd = ["oc"] + args
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        return res.stdout
+    except subprocess.CalledProcessError:
+        return ""
+
+
+def find_draining_nodes(target_node=None):
+    nodes = run_oc_json(["get", "nodes"]).get("items", [])
+    matched = []
+    for n in nodes:
+        name = n["metadata"]["name"]
+        if target_node and name != target_node:
+            continue
+        ann = n["metadata"].get("annotations", {})
+        mcd_state = ann.get("machineconfiguration.openshift.io/state", "")
+        mcd_reason = ann.get("machineconfiguration.openshift.io/reason", "")
+        unsched = n.get("spec", {}).get("unschedulable", False)
+        if target_node or unsched or mcd_state in ("Working", "Degraded"):
+            matched.append({
+                "name": name,
+                "unschedulable": unsched,
+                "mcd_state": mcd_state,
+                "mcd_reason": mcd_reason,
+            })
+    return matched
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Read-only triage tool for OpenShift Virtualization node drain stalls."
+    )
+    parser.add_argument("--node", default=None, help="Specific node name to inspect (default: auto-detect cordoned/draining nodes)")
+    parser.add_argument("--output", default=None, help="Optional path to save triage report as a plain-text evidence file")
+    args = parser.parse_args()
+
+    logger = EvidenceLogger(args.output)
+    try:
+        ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        logger.log("=== OpenShift Virtualization Drain Stall Triage ===")
+        logger.log(f"Timestamp (UTC): {ts}\n")
+
+        draining_nodes = find_draining_nodes(args.node)
+        if not draining_nodes:
+            logger.log("No cordoned (SchedulingDisabled) or Working/Degraded MCO nodes detected.")
+            sys.exit(0)
+
+        # Pre-fetch cluster-wide state once for speed
+        all_pods = run_oc_json(
+            ["get", "pods", "-A", "--field-selector=status.phase!=Succeeded,status.phase!=Failed"]
+        ).get("items", [])
+        all_vmims = run_oc_json(["get", "vmim", "-A"], optional=True).get("items", [])
+        all_vmis = run_oc_json(["get", "vmi", "-A"], optional=True).get("items", [])
+        all_pdbs = run_oc_json(["get", "pdb", "-A"], optional=True).get("items", [])
+        all_vas = run_oc_json(["get", "volumeattachment"], optional=True).get("items", [])
+
+        vmi_map = {(v["metadata"]["namespace"], v["metadata"]["name"]): v for v in all_vmis}
+        blockers_found = 0
+
+        for ninfo in draining_nodes:
+            nname = ninfo["name"]
+            logger.log(f"--- Node: {nname} ---")
+            logger.log(f"  Unschedulable : {ninfo['unschedulable']}")
+            logger.log(f"  MCD State     : {ninfo['mcd_state'] or 'N/A'}")
+            if ninfo["mcd_reason"]:
+                logger.log(f"  MCD Reason    : {ninfo['mcd_reason']}")
+
+            # 1. Identify non-DaemonSet pods still on this node
+            stuck_pods = []
+            for p in all_pods:
+                if p.get("spec", {}).get("nodeName") != nname:
+                    continue
+                owners = p.get("metadata", {}).get("ownerReferences", [])
+                if any(o.get("kind") == "DaemonSet" for o in owners):
+                    continue
+                # Skip static mirror pods
+                if "kubernetes.io/config.mirror" in p["metadata"].get("annotations", {}):
+                    continue
+                stuck_pods.append(p)
+
+            logger.log(f"  Movable pods still on node: {len(stuck_pods)}")
+            affected_namespaces = set()
+
+            for p in stuck_pods:
+                ns = p["metadata"]["namespace"]
+                pname = p["metadata"]["name"]
+                labels = p["metadata"].get("labels", {})
+                affected_namespaces.add(ns)
+
+                if labels.get("kubevirt.io") == "virt-launcher":
+                    vmi_name = labels.get("vm.kubevirt.io/name", "unknown")
+                    logger.log(f"\n  [VM POD] {ns}/{pname} (VMI: {vmi_name})")
+
+                    # Check VMI LiveMigratable condition
+                    vmi = vmi_map.get((ns, vmi_name))
+                    if vmi:
+                        for c in vmi.get("status", {}).get("conditions", []):
+                            if c.get("type") == "LiveMigratable" and c.get("status") == "False":
+                                blockers_found += 1
+                                logger.log(
+                                    f"    -> BLOCKER (VMI): LiveMigratable=False | {c.get('reason')}: {c.get('message')}"
+                                )
+
+                    # Check active VMIMs for this VMI
+                    matching_vmims = [
+                        m for m in all_vmims
+                        if m["metadata"]["namespace"] == ns
+                        and m.get("spec", {}).get("vmiName") == vmi_name
+                        and m.get("status", {}).get("phase") not in ("Succeeded", "Failed")
+                    ]
+                    if not matching_vmims:
+                        logger.log("    -> No active VMIM found (eviction may be blocked by PDB or evictionStrategy=None)")
+                    for m in matching_vmims:
+                        mname = m["metadata"]["name"]
+                        phase = m.get("status", {}).get("phase", "Unknown")
+                        blockers_found += 1
+                        logger.log(f"    -> ACTIVE VMIM: {ns}/{mname} (phase={phase})")
+
+                        # Check FailedScheduling / Warning events in this namespace for target pod
+                        ev_data = run_oc_json(
+                            ["get", "events", "-n", ns, "--field-selector", "type=Warning"],
+                            optional=True,
+                        )
+                        relevant_evs = [
+                            e for e in ev_data.get("items", [])
+                            if vmi_name in e.get("involvedObject", {}).get("name", "")
+                            or mname in e.get("involvedObject", {}).get("name", "")
+                        ]
+                        for e in relevant_evs[-5:]:
+                            logger.log(
+                                f"       EVENT [{e.get('reason')}]: {e.get('message')}"
+                            )
+                else:
+                    logger.log(f"  [STD POD] {ns}/{pname} (phase={p.get('status', {}).get('phase')})")
+
+            # 2. Check blocking PDBs in affected namespaces
+            for pdb in all_pdbs:
+                ns = pdb["metadata"]["namespace"]
+                if ns not in affected_namespaces:
+                    continue
+                st = pdb.get("status", {})
+                if st.get("expectedPods", 0) > 0 and st.get("disruptionsAllowed", 1) == 0:
+                    blockers_found += 1
+                    logger.log(
+                        f"\n  [BLOCKER PDB] {ns}/{pdb['metadata']['name']} has disruptionsAllowed=0 (expectedPods={st.get('expectedPods')})"
+                    )
+
+            # 3. Check VolumeAttachments stuck on this node
+            for va in all_vas:
+                if va.get("spec", {}).get("nodeName") != nname:
+                    continue
+                st = va.get("status", {})
+                detach_err = st.get("detachError", {}).get("message")
+                attach_err = st.get("attachError", {}).get("message")
+                if detach_err or attach_err:
+                    blockers_found += 1
+                    logger.log(
+                        f"\n  [BLOCKER STORAGE] VolumeAttachment {va['metadata']['name']} error: detach={detach_err}, attach={attach_err}"
+                    )
+
+            logger.log()
+
+        # 4. Pull recent MCO controller drain errors
+        mco_logs = run_oc_text([
+            "logs", "-n", "openshift-machine-config-operator",
+            "-l", "k8s-app=machine-config-controller", "--tail=80"
+        ])
+        drain_lines = [
+            line for line in mco_logs.splitlines()
+            if any(k in line.lower() for k in ("drain", "evict", "error", "timeout"))
+        ]
+        if drain_lines:
+            logger.log("--- Recent MachineConfigController Drain Logs (last 10 matching lines) ---")
+            for line in drain_lines[-10:]:
+                logger.log(f"  {line}")
+            logger.log()
+
+        if blockers_found:
+            logger.log(f"RESULT: {blockers_found} drain blocker(s) identified above.")
+            exit_code = 1
+        else:
+            logger.log("RESULT: No explicit VMIM/PDB/Storage blockers found; check MCO logs above.")
+            exit_code = 0
+
+        if args.output:
+            print(f"\nTriage evidence saved to: {args.output}")
+        sys.exit(exit_code)
+    finally:
+        logger.close()
+
+
+if __name__ == "__main__":
+    main()
