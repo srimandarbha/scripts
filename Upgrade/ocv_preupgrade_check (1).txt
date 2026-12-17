@@ -1,0 +1,883 @@
+#!/usr/bin/env python3
+"""
+Complete Read-Only Pre-Upgrade Check for OpenShift Virtualization (KubeVirt).
+
+Checks included:
+  1. Cluster baseline: ClusterOperators, MachineConfigPools (Degraded/Updating/Paused),
+     NodeHealthCheck (worker targeting), NotReady/SchedulingDisabled nodes
+  2. ClusterVersion Upgradeable=False gates & pending manual OLM InstallPlans
+  3. Hardware & OS node conditions (pressure/NPD faults) + BareMetalHost status
+  4. NMState (NNCP / NNCE) bare-metal network configuration health
+  5. HyperConverged liveMigrationConfig (NAD verification) & virt-handler readiness
+  6. CSI driver pod health & stuck/errored VolumeAttachments
+  7. CSI volume limits (CSINode allocatable.count) & per-node max volumes/LUNs
+     cap (--max-volumes-per-node / --max-luns-per-node, default: 512), including
+     drain headroom simulation
+  8. Stuck/in-flight VirtualMachineInstanceMigrations (VMIM)
+  9. PodDisruptionBudgets (PDB) blocking drains (disruptionsAllowed == 0)
+ 10. Hard podAntiAffinity, hard topologySpreadConstraints, node pinning,
+     LiveMigratable=False, and Storage/RDM/non-RWX PVC checks
+ 11. Bin-packing capacity headroom (First-Fit Decreasing) + recommended maxUnavailable
+ 12. Optional plain-text evidence file export (--output)
+
+Exit codes:
+  0 = PASS (warnings may be present)
+  1 = FAIL (one or more upgrade drain blockers detected)
+  2 = ERROR (failed to query cluster via `oc`)
+"""
+
+import argparse
+import datetime
+import json
+import re
+import subprocess
+import sys
+from collections import defaultdict
+
+
+# ---------------------------------------------------------------------------
+# Output / Evidence Logger
+# ---------------------------------------------------------------------------
+
+class EvidenceLogger:
+    def __init__(self, filepath=None):
+        self.filepath = filepath
+        self._fh = open(filepath, "w", encoding="utf-8") if filepath else None
+
+    def log(self, msg=""):
+        print(msg)
+        if self._fh:
+            self._fh.write(msg + "\n")
+
+    def close(self):
+        if self._fh:
+            self._fh.flush()
+            self._fh.close()
+            self._fh = None
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def run_oc_json(args, optional=False):
+    cmd = ["oc"] + args + ["-o", "json"]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        return json.loads(res.stdout)
+    except subprocess.CalledProcessError as e:
+        if optional:
+            return {"items": []}
+        print(f"ERROR: Command failed: {' '.join(cmd)}\n{e.stderr}", file=sys.stderr)
+        sys.exit(2)
+    except json.JSONDecodeError as e:
+        if optional:
+            return {"items": []}
+        print(f"ERROR: Invalid JSON from {' '.join(cmd)}: {e}", file=sys.stderr)
+        sys.exit(2)
+
+
+def parse_cpu_millicores(qty):
+    if not qty:
+        return 0
+    s = str(qty).strip()
+    if s.endswith("m"):
+        return int(float(s[:-1]))
+    if s.endswith("n"):
+        return int(float(s[:-1]) / 1_000_000)
+    return int(float(s) * 1000)
+
+
+def parse_mem_mib(qty):
+    if not qty:
+        return 0.0
+    s = str(qty).strip()
+    units = {
+        "Ki": 1 / 1024,
+        "Mi": 1.0,
+        "Gi": 1024.0,
+        "Ti": 1024.0 * 1024.0,
+        "K": 1000 / (1024 * 1024),
+        "M": 1000 * 1000 / (1024 * 1024),
+        "G": 1000**3 / (1024 * 1024),
+        "T": 1000**4 / (1024 * 1024),
+    }
+    m = re.match(r"^([0-9.]+)([A-Za-z]*)$", s)
+    if not m:
+        return 0.0
+    val, unit = float(m.group(1)), m.group(2)
+    return val * units.get(unit, 1.0 / (1024 * 1024))
+
+
+def pod_requests(pod):
+    cpu_m = 0
+    mem_mib = 0.0
+    for c in pod.get("spec", {}).get("containers", []):
+        req = c.get("resources", {}).get("requests", {})
+        cpu_m += parse_cpu_millicores(req.get("cpu"))
+        mem_mib += parse_mem_mib(req.get("memory"))
+    return cpu_m, mem_mib
+
+
+def can_bin_pack(drain_nodes, target_nodes, node_free, node_pods):
+    remaining = {n: [node_free[n][0], node_free[n][1]] for n in target_nodes}
+    to_move = [
+        p
+        for dn in drain_nodes
+        for p in node_pods.get(dn, [])
+        if not p["is_daemonset"]
+    ]
+    to_move.sort(key=lambda x: (x["mem_mib"], x["cpu_m"]), reverse=True)
+
+    unplaced = []
+    for p in to_move:
+        placed = False
+        candidates = sorted(
+            remaining.keys(),
+            key=lambda n: (remaining[n][1], remaining[n][0]),
+            reverse=True,
+        )
+        for tn in candidates:
+            if remaining[tn][0] >= p["cpu_m"] and remaining[tn][1] >= p["mem_mib"]:
+                remaining[tn][0] -= p["cpu_m"]
+                remaining[tn][1] -= p["mem_mib"]
+                placed = True
+                break
+        if not placed:
+            unplaced.append(f"{p['ns']}/{p['name']} ({p['mem_mib']:.0f} MiB, {p['cpu_m']}m)")
+    return (len(unplaced) == 0), unplaced
+
+
+# ---------------------------------------------------------------------------
+# Checks
+# ---------------------------------------------------------------------------
+
+def check_cluster_baseline(node_data):
+    fails, warns = [], []
+
+    # 1. ClusterOperators
+    cos = run_oc_json(["get", "co"], optional=True)
+    for co in cos.get("items", []):
+        name = co["metadata"]["name"]
+        conds = {c["type"]: c["status"] for c in co.get("status", {}).get("conditions", [])}
+        if conds.get("Available") != "True" or conds.get("Degraded") == "True":
+            fails.append(f"ClusterOperator '{name}' unhealthy (Available={conds.get('Available')}, Degraded={conds.get('Degraded')})")
+        elif conds.get("Progressing") == "True":
+            warns.append(f"ClusterOperator '{name}' is currently Progressing=True")
+
+    # 2. MachineConfigPools (master & worker pause coordination + degraded/updating)
+    mcps = run_oc_json(["get", "mcp"], optional=True)
+    paused_pools = []
+    unpaused_core_pools = []
+    for mcp in mcps.get("items", []):
+        name = mcp["metadata"]["name"]
+        paused = mcp.get("spec", {}).get("paused", False)
+        conds = {c["type"]: c["status"] for c in mcp.get("status", {}).get("conditions", [])}
+        if paused:
+            paused_pools.append(name)
+            warns.append(f"MachineConfigPool '{name}' is PAUSED (spec.paused=true)")
+        elif name in ("master", "worker"):
+            unpaused_core_pools.append(name)
+
+        if conds.get("Degraded") == "True":
+            fails.append(f"MachineConfigPool '{name}' is Degraded=True")
+        elif conds.get("Updating") == "True":
+            warns.append(f"MachineConfigPool '{name}' is currently Updating=True")
+
+    if "master" in paused_pools and "worker" in paused_pools:
+        warns.append("BOTH 'master' and 'worker' MCPs are paused — no MCO rollout will occur until at least one is unpaused")
+    elif "master" in unpaused_core_pools and "worker" in unpaused_core_pools:
+        warns.append("BOTH 'master' and 'worker' MCPs are unpaused — consider pausing 'worker' while 'master' rolls out to avoid simultaneous drain load")
+
+    # 3. NodeHealthCheck (NHC) targeting worker / all nodes
+    nhcs = run_oc_json(["get", "nodehealthcheck.remediation.medik8s.io"], optional=True)
+    for nhc in nhcs.get("items", []):
+        name = nhc["metadata"]["name"]
+        pause_reqs = nhc.get("spec", {}).get("pauseRequests", [])
+        match_labels = nhc.get("spec", {}).get("selector", {}).get("matchLabels", {})
+        targets_worker = (
+            not match_labels
+            or "node-role.kubernetes.io/worker" in match_labels
+        )
+        if targets_worker and not pause_reqs:
+            warns.append(
+                f"NodeHealthCheck '{name}' targets worker/all nodes and is ACTIVE (not paused) — pause NHC before rolling upgrade to prevent unintended fencing/reboot"
+            )
+        elif not pause_reqs:
+            warns.append(f"NodeHealthCheck '{name}' is ACTIVE (selector={match_labels})")
+
+    # 4. Nodes NotReady / SchedulingDisabled
+    ready_schedulable = []
+    for item in node_data.get("items", []):
+        name = item["metadata"]["name"]
+        unsched = item.get("spec", {}).get("unschedulable", False)
+        conds = {c["type"]: c["status"] for c in item.get("status", {}).get("conditions", [])}
+        if conds.get("Ready") != "True":
+            fails.append(f"Node '{name}' is NotReady")
+        elif unsched:
+            warns.append(f"Node '{name}' is already SchedulingDisabled (reduces drain headroom)")
+        else:
+            ready_schedulable.append(name)
+
+    return ready_schedulable, fails, warns
+
+
+def check_upgradeable_and_installplans():
+    """
+    Checks ClusterVersion Upgradeable=False / Failing=True conditions
+    and pending manual OLM InstallPlans across all namespaces.
+    """
+    fails, warns = [], []
+
+    cvs = run_oc_json(["get", "clusterversion"], optional=True)
+    for cv in cvs.get("items", []):
+        name = cv["metadata"]["name"]
+        for c in cv.get("status", {}).get("conditions", []):
+            ctype = c.get("type", "")
+            cstatus = c.get("status", "")
+            if ctype == "Upgradeable" and cstatus == "False":
+                fails.append(
+                    f"ClusterVersion '{name}' Upgradeable=False ({c.get('reason', '')}: {c.get('message', '')})"
+                )
+            elif ctype == "Failing" and cstatus == "True":
+                fails.append(
+                    f"ClusterVersion '{name}' Failing=True ({c.get('reason', '')}: {c.get('message', '')})"
+                )
+
+    ips = run_oc_json(["get", "installplan", "-A"], optional=True)
+    for ip in ips.get("items", []):
+        ns = ip["metadata"]["namespace"]
+        name = ip["metadata"]["name"]
+        approved = ip.get("spec", {}).get("approved", True)
+        phase = ip.get("status", {}).get("phase", "")
+        csvs = ", ".join(ip.get("spec", {}).get("clusterServiceVersionNames", []))
+        if not approved or phase == "RequiresApproval":
+            warns.append(
+                f"Pending manual InstallPlan {ns}/{name} (phase={phase}, CSVs=[{csvs}]) — operator will not auto-upgrade"
+            )
+
+    return fails, warns
+
+
+def check_hardware_health(node_data):
+    fails, warns = [], []
+    bad_true_conditions = {
+        "MemoryPressure",
+        "DiskPressure",
+        "PIDPressure",
+        "NetworkUnavailable",
+        "KernelDeadlock",
+        "ReadonlyFilesystem",
+        "CorruptDockerOverlay2",
+    }
+
+    for item in node_data.get("items", []):
+        name = item["metadata"]["name"]
+        for c in item.get("status", {}).get("conditions", []):
+            ctype = c.get("type", "")
+            cstatus = c.get("status", "")
+            if ctype in bad_true_conditions and cstatus == "True":
+                fails.append(f"Node '{name}' hardware/OS condition {ctype}=True ({c.get('reason', '')}: {c.get('message', '')})")
+
+    bmhs = run_oc_json(["get", "bmh", "-A"], optional=True)
+    for bmh in bmhs.get("items", []):
+        ns = bmh["metadata"]["namespace"]
+        name = bmh["metadata"]["name"]
+        status = bmh.get("status", {})
+        op_status = (status.get("operationalStatus") or "").strip()
+        op_lower = op_status.lower()
+        err_type = (status.get("errorType") or "").strip()
+        err_msg = (status.get("errorMessage") or "").strip()
+
+        # operationalStatus=discovered with no errorType is a normal inventory state, not a failure
+        has_error = bool(err_type) or ("error" in op_lower) or ("fail" in op_lower)
+        if has_error:
+            fails.append(
+                f"BareMetalHost {ns}/{name} fault: operationalStatus={op_status or 'unknown'}, errorType={err_type} {err_msg}".strip()
+            )
+        elif op_lower in ("discovered", "inspecting", "registering", "provisioning", "deprovisioning"):
+            warns.append(
+                f"BareMetalHost {ns}/{name} operationalStatus={op_status} (no errorType)"
+            )
+
+    return fails, warns
+
+
+def check_nmstate_health():
+    """
+    Read-only NMState check:
+      - NodeNetworkConfigurationPolicy (NNCP): flags Degraded=True, Available=False, or Progressing=True
+      - NodeNetworkConfigurationEnactment (NNCE): flags per-node Failing or Progressing
+    Safely skips if kubernetes-nmstate CRDs are not installed.
+    """
+    fails, warns = [], []
+
+    nncps = run_oc_json(["get", "nncp"], optional=True)
+    for p in nncps.get("items", []):
+        name = p["metadata"]["name"]
+        conds = {c["type"]: c["status"] for c in p.get("status", {}).get("conditions", [])}
+        if conds.get("Degraded") == "True" or conds.get("Available") == "False":
+            fails.append(
+                f"NMState NNCP '{name}' is unhealthy (Available={conds.get('Available')}, Degraded={conds.get('Degraded')})"
+            )
+        elif conds.get("Progressing") == "True":
+            warns.append(f"NMState NNCP '{name}' is currently Progressing=True")
+
+    nnces = run_oc_json(["get", "nnce"], optional=True)
+    for e in nnces.get("items", []):
+        name = e["metadata"]["name"]
+        conds = {c["type"]: c["status"] for c in e.get("status", {}).get("conditions", [])}
+        if conds.get("Failing") == "True":
+            fails.append(f"NMState NNCE '{name}' is Failing=True (node network config failed to apply)")
+        elif conds.get("Progressing") == "True":
+            warns.append(f"NMState NNCE '{name}' is currently Progressing=True")
+
+    return fails, warns
+
+
+def check_hco_and_virt_handler(cnv_namespace="openshift-cnv"):
+    """
+    Validates HyperConverged liveMigrationConfig (including dedicated migration NAD)
+    and checks that all virt-handler pods are Running and Ready.
+    """
+    fails, warns, info = [], [], []
+
+    hcos = run_oc_json(["get", "hyperconverged", "-n", cnv_namespace], optional=True)
+    for hco in hcos.get("items", []):
+        name = hco["metadata"]["name"]
+        lmc = hco.get("spec", {}).get("liveMigrationConfig", {})
+        p_cluster = lmc.get("parallelMigrationsPerCluster", "default(5)")
+        p_node = lmc.get("parallelOutboundMigrationsPerNode", "default(2)")
+        timeout_gib = lmc.get("completionTimeoutPerGiB", "default(800)")
+        mig_net = lmc.get("network")
+
+        info.append(
+            f"HCO '{name}' liveMigrationConfig: parallelPerCluster={p_cluster}, "
+            f"parallelOutboundPerNode={p_node}, completionTimeoutPerGiB={timeout_gib}, "
+            f"network={mig_net or 'pod-network(default)'}"
+        )
+
+        if mig_net:
+            if "/" in mig_net:
+                nad_ns, nad_name = mig_net.split("/", 1)
+            else:
+                nad_ns, nad_name = cnv_namespace, mig_net
+            nad = run_oc_json(["get", "network-attachment-definition", nad_name, "-n", nad_ns], optional=True)
+            if not nad.get("metadata"):
+                fails.append(
+                    f"HCO '{name}' references liveMigrationConfig.network='{mig_net}', but NetworkAttachmentDefinition '{nad_ns}/{nad_name}' was NOT found"
+                )
+
+    vh_pods = run_oc_json(["get", "pods", "-n", cnv_namespace, "-l", "kubevirt.io=virt-handler"], optional=True)
+    vh_items = vh_pods.get("items", [])
+    if not vh_items:
+        warns.append(f"No virt-handler pods found in namespace '{cnv_namespace}'")
+    for p in vh_items:
+        pname = p["metadata"]["name"]
+        node = p.get("spec", {}).get("nodeName", "unscheduled")
+        phase = p.get("status", {}).get("phase", "")
+        c_statuses = p.get("status", {}).get("containerStatuses", [])
+        all_ready = bool(c_statuses) and all(cs.get("ready", False) for cs in c_statuses)
+        if phase != "Running" or not all_ready:
+            fails.append(f"virt-handler pod {cnv_namespace}/{pname} (node: {node}) is unhealthy (phase={phase}, ready={all_ready})")
+
+    return fails, warns, info
+
+
+def check_csi_and_volumeattachments(pod_data, va_data):
+    """
+    Checks for stuck/errored VolumeAttachments and unhealthy CSI driver pods.
+    """
+    fails, warns = [], []
+
+    for va in va_data.get("items", []):
+        name = va["metadata"]["name"]
+        status = va.get("status", {})
+        attached = status.get("attached", True)
+        attach_err = status.get("attachError", {}).get("message")
+        detach_err = status.get("detachError", {}).get("message")
+        node = va.get("spec", {}).get("nodeName", "unknown")
+        if attach_err or detach_err:
+            fails.append(
+                f"VolumeAttachment '{name}' (node: {node}) error: attachError={attach_err}, detachError={detach_err}"
+            )
+        elif not attached:
+            warns.append(f"VolumeAttachment '{name}' (node: {node}) is not attached (attached=False)")
+
+    csi_keywords = ("csi", "portworx", "px-", "vxflexos", "powermax", "powerstore", "isilon", "unity")
+    for p in pod_data.get("items", []):
+        ns = p["metadata"]["namespace"]
+        pname = p["metadata"]["name"]
+        combined = f"{ns}/{pname}".lower()
+        if not any(k in combined for k in csi_keywords):
+            continue
+        phase = p.get("status", {}).get("phase", "")
+        if phase in ("Succeeded",):
+            continue
+        c_statuses = p.get("status", {}).get("containerStatuses", [])
+        all_ready = bool(c_statuses) and all(cs.get("ready", False) for cs in c_statuses)
+        if phase != "Running" or not all_ready:
+            fails.append(f"Storage/CSI pod {ns}/{pname} is unhealthy (phase={phase}, ready={all_ready})")
+
+    return fails, warns
+
+
+def check_csi_volume_limits(va_data, ready_nodes, max_unavailable, max_volumes_per_node=512, warn_pct=85.0):
+    """
+    Validates per-node CSI volume limits and per-node max volumes/LUNs cap:
+      1. Queries CSINode objects for spec.drivers[].allocatable.count per node/driver.
+      2. Compares current VolumeAttachment counts against CSINode allocatable.count
+         and the per-node max_volumes_per_node cap (default: 512).
+      3. Simulates draining the top `max_unavailable` most volume-heavy ready nodes
+         to verify remaining ready nodes have enough free volume/LUN slots to absorb
+         migrating PVCs without hitting MaxVolumeCount or per-node volume/LUN limits.
+    """
+    fails, warns, info = [], [], []
+    csinodes = run_oc_json(["get", "csinode"], optional=True)
+
+    ready_set = set(ready_nodes)
+    node_total_vas = defaultdict(int)
+    node_driver_vas = defaultdict(int)
+    for va in va_data.get("items", []):
+        spec = va.get("spec", {})
+        node = spec.get("nodeName")
+        attacher = spec.get("attacher")
+        if node:
+            node_total_vas[node] += 1
+            if attacher:
+                node_driver_vas[(node, attacher)] += 1
+
+    csinode_limits = {}
+    drivers_with_limit = set()
+    drivers_without_limit = set()
+
+    for cn in csinodes.get("items", []):
+        node = cn["metadata"]["name"]
+        for drv in cn.get("spec", {}).get("drivers", []):
+            dname = drv.get("name")
+            if not dname:
+                continue
+            alloc_count = drv.get("allocatable", {}).get("count")
+            if isinstance(alloc_count, int) and alloc_count > 0:
+                csinode_limits[(node, dname)] = alloc_count
+                drivers_with_limit.add(dname)
+            else:
+                drivers_without_limit.add(dname)
+
+    # 1. Per-node, per-driver CSINode limit checks
+    for (node, dname), limit in sorted(csinode_limits.items()):
+        if ready_set and node not in ready_set:
+            continue
+        cur = node_driver_vas.get((node, dname), 0)
+        pct = (cur / limit) * 100.0
+        if cur >= limit:
+            fails.append(
+                f"CSI volume limit reached on node '{node}' for driver '{dname}': {cur}/{limit} VolumeAttachments"
+            )
+        elif pct >= warn_pct:
+            warns.append(
+                f"CSI volume utilization high on node '{node}' for driver '{dname}': {cur}/{limit} ({pct:.0f}%)"
+            )
+
+    # 2. Per-node max volumes / LUNs cap check (default: 512)
+    effective_cap = max_volumes_per_node if (max_volumes_per_node is not None and max_volumes_per_node > 0) else 512
+    for node in sorted(ready_nodes):
+        cur_total = node_total_vas.get(node, 0)
+        pct = (cur_total / effective_cap) * 100.0
+        if cur_total >= effective_cap:
+            fails.append(
+                f"Max volumes/LUNs cap reached on node '{node}': {cur_total}/{effective_cap} VolumeAttachments (max_volumes_per_node={effective_cap})"
+            )
+        elif pct >= warn_pct:
+            warns.append(
+                f"Volume/LUN utilization high on node '{node}': {cur_total}/{effective_cap} ({pct:.0f}%, max_volumes_per_node={effective_cap})"
+            )
+
+    # 3. Drain headroom simulation across remaining ready nodes
+    if len(ready_nodes) > max_unavailable:
+        # 3a. Per-driver CSINode drain headroom
+        for dname in sorted(drivers_with_limit):
+            eligible = [n for n in ready_nodes if (n, dname) in csinode_limits]
+            if len(eligible) <= max_unavailable:
+                continue
+            eligible_sorted = sorted(
+                eligible,
+                key=lambda n: node_driver_vas.get((n, dname), 0),
+                reverse=True,
+            )
+            drain_nodes = eligible_sorted[:max_unavailable]
+            target_nodes = eligible_sorted[max_unavailable:]
+            incoming = sum(node_driver_vas.get((n, dname), 0) for n in drain_nodes)
+            free_slots = sum(
+                max(0, csinode_limits[(n, dname)] - node_driver_vas.get((n, dname), 0))
+                for n in target_nodes
+            )
+            if incoming > 0 and incoming > free_slots:
+                fails.append(
+                    f"Drain CSI volume headroom FAIL for driver '{dname}': draining {', '.join(drain_nodes)} "
+                    f"moves {incoming} volume(s), but remaining {len(target_nodes)} node(s) only have {free_slots} free CSINode slot(s)"
+                )
+
+        # 3b. Total per-node max volumes/LUNs drain headroom
+        nodes_sorted = sorted(
+            ready_nodes,
+            key=lambda n: node_total_vas.get(n, 0),
+            reverse=True,
+        )
+        drain_nodes = nodes_sorted[:max_unavailable]
+        target_nodes = nodes_sorted[max_unavailable:]
+        incoming = sum(node_total_vas.get(n, 0) for n in drain_nodes)
+        free_slots = sum(
+            max(0, effective_cap - node_total_vas.get(n, 0))
+            for n in target_nodes
+        )
+        if incoming > 0 and incoming > free_slots:
+            fails.append(
+                f"Drain volume/LUN headroom FAIL (max_volumes_per_node={effective_cap}): draining {', '.join(drain_nodes)} "
+                f"moves {incoming} VolumeAttachment(s), but remaining {len(target_nodes)} node(s) only have {free_slots} free volume/LUN slot(s)"
+            )
+
+    peak_node = max(ready_nodes, key=lambda n: node_total_vas.get(n, 0)) if ready_nodes else None
+    peak_count = node_total_vas.get(peak_node, 0) if peak_node else 0
+    info.append(
+        f"Peak node VolumeAttachments: {peak_count} ({peak_node or 'N/A'}) | "
+        f"CSINode drivers with limit={len(drivers_with_limit)}, without limit={len(drivers_without_limit)} | "
+        f"max_volumes_per_node={effective_cap}"
+    )
+
+    return fails, warns, info
+
+
+def check_vmims(ns_args):
+    fails = []
+    data = run_oc_json(["get", "vmim"] + ns_args, optional=True)
+    active_phases = {"Pending", "Scheduling", "Scheduled", "PreparingTarget", "TargetReady", "Running"}
+    for m in data.get("items", []):
+        phase = m.get("status", {}).get("phase", "")
+        if phase in active_phases:
+            fails.append(
+                f"In-flight/stuck VMIM {m['metadata']['namespace']}/{m['metadata']['name']} (phase={phase})"
+            )
+    return fails
+
+
+def check_pdbs(ns_args):
+    warns = []
+    data = run_oc_json(["get", "pdb"] + ns_args, optional=True)
+    for pdb in data.get("items", []):
+        ns = pdb["metadata"]["namespace"]
+        name = pdb["metadata"]["name"]
+        status = pdb.get("status", {})
+        allowed = status.get("disruptionsAllowed", 1)
+        expected = status.get("expectedPods", 0)
+        if expected > 0 and allowed == 0:
+            warns.append(f"PDB {ns}/{name} has disruptionsAllowed=0 (expectedPods={expected})")
+    return warns
+
+
+def check_vmis_and_storage(ns_args, schedulable_count, max_unavailable):
+    fails, warns = [], []
+    safe_limit = max(0, schedulable_count - max_unavailable)
+
+    vmi_data = run_oc_json(["get", "vmi"] + ns_args, optional=True)
+    pvc_data = run_oc_json(["get", "pvc"] + ns_args, optional=True)
+    pvcs = {}
+    for p in pvc_data.get("items", []):
+        key = (p["metadata"]["namespace"], p["metadata"]["name"])
+        pvcs[key] = {
+            "accessModes": p.get("spec", {}).get("accessModes", []),
+            "volumeMode": p.get("spec", {}).get("volumeMode", "Filesystem"),
+            "phase": p.get("status", {}).get("phase", ""),
+        }
+
+    hard_aa_groups = defaultdict(list)
+    hard_tsc_groups = defaultdict(list)
+
+    for vmi in vmi_data.get("items", []):
+        ns = vmi["metadata"]["namespace"]
+        name = vmi["metadata"]["name"]
+        spec = vmi.get("spec", {})
+        node_name = vmi.get("status", {}).get("nodeName", "unscheduled")
+        ref = f"{ns}/{name} (node: {node_name})"
+
+        for c in vmi.get("status", {}).get("conditions", []):
+            if c.get("type") == "LiveMigratable" and c.get("status") == "False":
+                fails.append(f"VM {ref} is LiveMigratable=False ({c.get('reason', 'unknown')}: {c.get('message', '')})")
+
+        aa_rules = (
+            spec.get("affinity", {})
+            .get("podAntiAffinity", {})
+            .get("requiredDuringSchedulingIgnoredDuringExecution", [])
+        )
+        for r in aa_rules:
+            if r.get("topologyKey") == "kubernetes.io/hostname":
+                sel = json.dumps(r.get("labelSelector", {}), sort_keys=True)
+                hard_aa_groups[(ns, sel)].append(ref)
+
+        for tsc in spec.get("topologySpreadConstraints", []):
+            if (
+                tsc.get("topologyKey") == "kubernetes.io/hostname"
+                and tsc.get("whenUnsatisfiable") == "DoNotSchedule"
+            ):
+                sel = json.dumps(tsc.get("labelSelector", {}), sort_keys=True)
+                hard_tsc_groups[(ns, sel)].append((ref, tsc.get("maxSkew", 1)))
+
+        if "kubernetes.io/hostname" in spec.get("nodeSelector", {}):
+            fails.append(f"VM {ref} is hard-pinned via nodeSelector kubernetes.io/hostname")
+
+        for vol in spec.get("volumes", []):
+            vname = vol.get("name", "unknown")
+            if "hostDisk" in vol:
+                fails.append(f"VM {ref} uses hostDisk/RDM-style volume '{vname}' (non-migratable)")
+            elif "emptyDir" in vol:
+                warns.append(f"VM {ref} uses emptyDir volume '{vname}'")
+            elif "persistentVolumeClaim" in vol:
+                pvc_name = vol["persistentVolumeClaim"].get("claimName")
+                pinfo = pvcs.get((ns, pvc_name))
+                if pinfo:
+                    if pinfo["phase"] != "Bound":
+                        fails.append(f"VM {ref} PVC '{pvc_name}' is not Bound (phase={pinfo['phase']})")
+                    modes = pinfo["accessModes"]
+                    if "ReadWriteMany" not in modes:
+                        fails.append(
+                            f"VM {ref} PVC '{pvc_name}' uses {modes} (not RWX — blocks live migration)"
+                        )
+            elif "dataVolume" in vol:
+                dv_name = vol["dataVolume"].get("name")
+                pinfo = pvcs.get((ns, dv_name))
+                if pinfo and "ReadWriteMany" not in pinfo["accessModes"]:
+                    fails.append(
+                        f"VM {ref} DataVolume PVC '{dv_name}' uses {pinfo['accessModes']} (not RWX — blocks live migration)"
+                    )
+
+    aa_margin = schedulable_count
+    for (ns, sel), members in sorted(hard_aa_groups.items()):
+        count = len(members)
+        aa_margin = min(aa_margin, max(0, schedulable_count - count))
+        if count >= safe_limit:
+            fails.append(
+                f"Hard podAntiAffinity deadlock in {ns}: {count} VMs >= {safe_limit} remaining nodes (selector={sel})"
+            )
+        else:
+            warns.append(
+                f"Hard podAntiAffinity in {ns}: {count} VMs fits for now, but prefer 'preferredDuringSchedulingIgnoredDuringExecution'"
+            )
+
+    for (ns, sel), entries in sorted(hard_tsc_groups.items()):
+        warns.append(
+            f"Hard topologySpreadConstraints (DoNotSchedule) in {ns} on {len(entries)} VM(s) (selector={sel}); recommend ScheduleAnyway"
+        )
+
+    return fails, warns, aa_margin
+
+
+def check_capacity_and_max_unavailable(node_data, pod_data, ready_nodes, buffer_pct):
+    fails, warns = [], []
+
+    allocatable = {}
+    for item in node_data.get("items", []):
+        name = item["metadata"]["name"]
+        if name not in ready_nodes:
+            continue
+        alloc = item.get("status", {}).get("allocatable", {})
+        alloc_cpu = parse_cpu_millicores(alloc.get("cpu"))
+        alloc_mem = parse_mem_mib(alloc.get("memory"))
+        factor = max(0.1, 1.0 - (buffer_pct / 100.0))
+        allocatable[name] = (int(alloc_cpu * factor), alloc_mem * factor)
+
+    node_pods = defaultdict(list)
+    used = defaultdict(lambda: [0, 0.0])
+
+    for p in pod_data.get("items", []):
+        n = p.get("spec", {}).get("nodeName")
+        if not n or n not in allocatable:
+            continue
+        cpu_m, mem_mib = pod_requests(p)
+        owners = p.get("metadata", {}).get("ownerReferences", [])
+        is_ds = any(o.get("kind") == "DaemonSet" for o in owners)
+        node_pods[n].append(
+            {
+                "ns": p["metadata"]["namespace"],
+                "name": p["metadata"]["name"],
+                "cpu_m": cpu_m,
+                "mem_mib": mem_mib,
+                "is_daemonset": is_ds,
+            }
+        )
+        used[n][0] += cpu_m
+        used[n][1] += mem_mib
+
+    node_free = {
+        n: (max(0, ac - used[n][0]), max(0.0, am - used[n][1]))
+        for n, (ac, am) in allocatable.items()
+    }
+
+    heaviest_nodes = sorted(
+        ready_nodes,
+        key=lambda n: sum(p["mem_mib"] for p in node_pods[n] if not p["is_daemonset"]),
+        reverse=True,
+    )
+
+    capacity_ceiling = 0
+    first_unplaced = []
+    max_k_test = min(len(ready_nodes) - 1, 5)
+    for k in range(1, max_k_test + 1):
+        drain_set = set(heaviest_nodes[:k])
+        target_set = [n for n in ready_nodes if n not in drain_set]
+        ok, unplaced = can_bin_pack(drain_set, target_set, node_free, node_pods)
+        if ok:
+            capacity_ceiling = k
+        else:
+            if k == 1:
+                first_unplaced = unplaced
+            break
+
+    if capacity_ceiling == 0 and heaviest_nodes:
+        sample = ", ".join(first_unplaced[:5])
+        fails.append(
+            f"Capacity headroom FAIL: draining heaviest node ({heaviest_nodes[0]}) cannot bin-pack "
+            f"with {buffer_pct}% buffer. Unplaced sample: {sample}"
+        )
+
+    return capacity_ceiling, heaviest_nodes[:3], fails, warns
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Complete read-only OpenShift Virtualization pre-upgrade check."
+    )
+    parser.add_argument("--node-selector", default=None, help="Optional node selector (e.g. node-role.kubernetes.io/worker=)")
+    parser.add_argument("--max-unavailable", type=int, default=1, help="Target maxUnavailable to validate (default: 1)")
+    parser.add_argument("--buffer-pct", type=float, default=15.0, help="Memory/CPU safety buffer %% per node (default: 15)")
+    parser.add_argument(
+        "--max-volumes-per-node",
+        "--max-luns-per-node",
+        dest="max_volumes_per_node",
+        type=int,
+        default=512,
+        help="Per-node max volumes/LUNs (VolumeAttachments) cap (default: 512)",
+    )
+    parser.add_argument("--namespace", default=None, help="Limit VM/PVC/PDB/VMIM checks to one namespace")
+    parser.add_argument("--cnv-namespace", default="openshift-cnv", help="OpenShift Virtualization namespace (default: openshift-cnv)")
+    parser.add_argument("--output", default=None, help="Optional path to save output as a plain-text evidence file")
+    args = parser.parse_args()
+
+    logger = EvidenceLogger(args.output)
+    try:
+        timestamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+        node_args = ["get", "nodes"] + (["-l", args.node_selector] if args.node_selector else [])
+        node_data = run_oc_json(node_args)
+        pod_data = run_oc_json(["get", "pods", "-A", "--field-selector=status.phase!=Succeeded,status.phase!=Failed"])
+        va_data = run_oc_json(["get", "volumeattachment"], optional=True)
+        ns_args = ["-n", args.namespace] if args.namespace else ["-A"]
+
+        logger.log("=== OpenShift Virtualization Pre-Upgrade Check ===")
+        logger.log(f"Timestamp (UTC)           : {timestamp}")
+        logger.log(f"Node selector             : {args.node_selector or 'ALL'}")
+        logger.log(f"Namespace scope           : {args.namespace or 'ALL'}")
+        logger.log(f"Target maxUnavailable     : {args.max_unavailable}")
+        logger.log(f"Safety buffer             : {args.buffer_pct}%")
+        logger.log(f"Max volumes/LUNs per node : {args.max_volumes_per_node}\n")
+
+        all_fails, all_warns = [], []
+
+        # 1. Baseline (COs, MCPs, NHC, Nodes)
+        ready_nodes, f, w = check_cluster_baseline(node_data)
+        all_fails.extend(f)
+        all_warns.extend(w)
+        logger.log(f"Ready & schedulable nodes : {len(ready_nodes)}")
+
+        # 2. ClusterVersion Upgradeable & InstallPlans
+        f, w = check_upgradeable_and_installplans()
+        all_fails.extend(f)
+        all_warns.extend(w)
+
+        # 3. Hardware & BMH health
+        f, w = check_hardware_health(node_data)
+        all_fails.extend(f)
+        all_warns.extend(w)
+
+        # 4. NMState (NNCP / NNCE) bare-metal network config health
+        f, w = check_nmstate_health()
+        all_fails.extend(f)
+        all_warns.extend(w)
+
+        # 5. HyperConverged liveMigrationConfig & virt-handler readiness
+        f, w, hco_info = check_hco_and_virt_handler(args.cnv_namespace)
+        all_fails.extend(f)
+        all_warns.extend(w)
+        for line in hco_info:
+            logger.log(f"Migration config          : {line}")
+
+        # 6. CSI pods & VolumeAttachments
+        f, w = check_csi_and_volumeattachments(pod_data, va_data)
+        all_fails.extend(f)
+        all_warns.extend(w)
+
+        # 7. CSI volume limits (CSINode allocatable.count) & max_volumes_per_node cap
+        f, w, vol_info = check_csi_volume_limits(
+            va_data, ready_nodes, args.max_unavailable, args.max_volumes_per_node
+        )
+        all_fails.extend(f)
+        all_warns.extend(w)
+        for line in vol_info:
+            logger.log(f"Volume/LUN limits         : {line}")
+
+        # 8. VMIMs & PDBs
+        all_fails.extend(check_vmims(ns_args))
+        all_warns.extend(check_pdbs(ns_args))
+
+        # 9. VMIs, Affinity, TSC, Storage/RDM
+        f, w, aa_margin = check_vmis_and_storage(ns_args, len(ready_nodes), args.max_unavailable)
+        all_fails.extend(f)
+        all_warns.extend(w)
+
+        # 10. Capacity bin-packing & recommended maxUnavailable
+        cap_ceiling, top_nodes, f, w = check_capacity_and_max_unavailable(
+            node_data, pod_data, ready_nodes, args.buffer_pct
+        )
+        all_fails.extend(f)
+        all_warns.extend(w)
+
+        if cap_ceiling == 0:
+            recommended_max_unavail = 0
+        elif cap_ceiling == 1:
+            recommended_max_unavail = 1
+        else:
+            recommended_max_unavail = max(1, min(cap_ceiling - 1, aa_margin, 3))
+
+        logger.log(f"Capacity drain ceiling    : {cap_ceiling} node(s) (with {args.buffer_pct}% safety buffer)")
+        logger.log(f"Heaviest node(s)          : {', '.join(top_nodes)}")
+        logger.log(f"Anti-affinity node margin : {aa_margin} node(s)")
+        logger.log(f"Recommended maxUnavailable: {recommended_max_unavail} (worker MCP; always 1 for master MCP)\n")
+
+        if all_warns:
+            logger.log(f"--- WARNINGS ({len(all_warns)}) ---")
+            for msg in all_warns:
+                logger.log(f"[WARN] {msg}")
+            logger.log()
+
+        if all_fails:
+            logger.log(f"--- FAILURES ({len(all_fails)}) ---")
+            for msg in all_fails:
+                logger.log(f"[FAIL] {msg}")
+            logger.log("\nRESULT: FAIL (exit code 1) — Resolve the above blockers before starting the MCP upgrade.")
+            exit_code = 1
+        else:
+            logger.log("RESULT: PASS (exit code 0) — No blocking drain, storage/RDM, anti-affinity, or capacity issues detected.")
+            exit_code = 0
+
+        if args.output:
+            print(f"\nEvidence saved to: {args.output}")
+        sys.exit(exit_code)
+    finally:
+        logger.close()
+
+
+if __name__ == "__main__":
+    main()
